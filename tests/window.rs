@@ -39,7 +39,7 @@ fn player(root: &Path, ini: &str) -> Harness<'static, App> {
 fn open_window(root: &Path) -> Harness<'static, App> {
     let data = root.join("data");
     let mut harness = Harness::builder()
-        .with_size(egui::vec2(1040.0, 1200.0))
+        .with_size(egui::vec2(1180.0, 760.0))
         .build_eframe(move |cc| App::new(&cc.egui_ctx, Launcher::new(data)));
     settle(&mut harness);
     harness
@@ -59,6 +59,14 @@ fn settle(harness: &mut Harness<'static, App>) {
     harness.run_steps(2);
 }
 
+fn copied(harness: &Harness<'static, App>) -> Option<String> {
+    let commands = &harness.output().platform_output.commands;
+    commands.iter().find_map(|command| match command {
+        OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
 fn ini(root: &Path) -> String {
     fs::read_to_string(root.join("mods/Coop/SeamlessCoop/ersc_settings.ini")).unwrap()
 }
@@ -69,16 +77,7 @@ fn a_key_from_one_window_sets_up_the_other() {
     let mut host = player(host_dir.path(), &INI.replace("35", "80"));
     host.get_by_label("Create key").click();
     host.step();
-    let key = host
-        .output()
-        .platform_output
-        .commands
-        .iter()
-        .find_map(|command| match command {
-            OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        })
-        .expect("the key is copied");
+    let key = copied(&host).expect("the key is copied");
 
     let guest_dir = tempfile::tempdir().unwrap();
     let mut guest = player(guest_dir.path(), INI);
@@ -122,4 +121,55 @@ fn a_new_player_is_asked_for_the_mod_folder() {
     let window = open_window(dir.path());
     window.get_by_label("Choose folder");
     assert!(window.query_by_label("Create key").is_none());
+}
+
+#[test]
+fn the_report_is_copied_without_the_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let ini = INI.replace("cooppassword = ", "cooppassword = open sesame");
+    let mut window = player(dir.path(), &ini);
+    window.get_by_label("Copy report").click();
+    let start = Instant::now();
+    let report = loop {
+        window.step();
+        if let Some(text) = copied(&window) {
+            break text;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "no report");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(report.contains("[on] Seamless Co-op"), "{report}");
+    assert!(!report.contains("sesame"), "{report}");
+    assert!(dir.path().join("data/report.txt").is_file());
+}
+
+#[test]
+fn a_missing_co_op_dll_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(player(dir.path(), INI));
+    fs::remove_file(dir.path().join("mods/Coop/SeamlessCoop/ersc.dll")).unwrap();
+    let window = open_window(dir.path());
+    window.get_by_label_contains("ersc.dll is missing (Coop)");
+    window.get_by_label("Open on Nexus");
+}
+
+#[test]
+fn switches_change_mods_and_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut window = player(dir.path(), INI);
+    window.get_by_label("Settings").click();
+    window.run_steps(3);
+    window
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Allow invaders")
+        .click();
+    window.run_steps(3);
+    assert!(ini(dir.path()).contains("allow_invaders = 0"));
+
+    window.get_by_label("Mods").click();
+    window.run_steps(3);
+    window
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Seamless Co-op")
+        .click();
+    window.run_steps(3);
+    window.get_by_label("No mod is turned on");
 }

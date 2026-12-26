@@ -13,8 +13,8 @@ fn main() -> eframe::Result {
     );
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([1040.0, 740.0])
-            .with_min_inner_size([820.0, 560.0])
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([960.0, 640.0])
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
                     .expect("the bundled icon is a valid PNG"),

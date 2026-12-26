@@ -1,20 +1,23 @@
-//! Colours, type and the ring.
+//! Colours and type.
 //!
-//! Lake teal for the surroundings, gold for "ready", scarlet for "missing":
+//! Night blue for the surroundings, gold for "ready", scarlet for "missing":
 //! the game uses gold and red signs for friends and invaders the same way.
 
 use eframe::egui::{
-    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Painter,
-    Pos2, Stroke, TextStyle, Vec2, Visuals, epaint::PathStroke,
+    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak,
+    Margin, Stroke, TextStyle, Vec2, Visuals,
 };
 
-pub const DEEP: Color32 = Color32::from_rgb(0x0F, 0x23, 0x2B);
-pub const LAKE: Color32 = Color32::from_rgb(0x17, 0x30, 0x3A);
-pub const SHALLOW: Color32 = Color32::from_rgb(0x25, 0x45, 0x50);
-pub const MIST: Color32 = Color32::from_rgb(0xE3, 0xEB, 0xE6);
-pub const HAZE: Color32 = Color32::from_rgb(0x9D, 0xB5, 0xB4);
-pub const GOLD: Color32 = Color32::from_rgb(0xE9, 0xC4, 0x6F);
-pub const SCARLET: Color32 = Color32::from_rgb(0xF0, 0x8A, 0x74);
+pub const DEEP: Color32 = Color32::from_rgb(0x08, 0x13, 0x1A);
+/// Glass over the painted lake. Dark enough for text on the brightest part.
+pub const GLASS: Color32 = Color32::from_rgba_premultiplied(0x08, 0x14, 0x1B, 0xE4);
+pub const RAISED: Color32 = Color32::from_rgba_premultiplied(0x07, 0x0D, 0x0F, 0x10);
+pub const LINE: Color32 = Color32::from_rgba_premultiplied(0x22, 0x31, 0x34, 0x40);
+pub const CONTROL: Color32 = Color32::from_rgb(0x1D, 0x35, 0x3F);
+pub const MIST: Color32 = Color32::from_rgb(0xEE, 0xF1, 0xEA);
+pub const HAZE: Color32 = Color32::from_rgb(0xA6, 0xBB, 0xBA);
+pub const GOLD: Color32 = Color32::from_rgb(0xF0, 0xCB, 0x78);
+pub const SCARLET: Color32 = Color32::from_rgb(0xF5, 0x90, 0x78);
 
 pub fn display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("display".into()))
@@ -43,10 +46,16 @@ pub fn install(ctx: &Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+    // The letters sit a little high in their line, which shows inside buttons.
+    let tweak = FontTweak {
+        y_offset_factor: 0.07,
+        ..FontTweak::default()
+    };
     for (name, bytes) in bundled {
-        fonts
-            .font_data
-            .insert(name.to_owned(), FontData::from_static(bytes).into());
+        fonts.font_data.insert(
+            name.to_owned(),
+            FontData::from_static(bytes).tweak(tweak.clone()).into(),
+        );
         let family = if name == "body" {
             FontFamily::Proportional
         } else {
@@ -64,101 +73,51 @@ pub fn install(ctx: &Context) {
             (TextStyle::Small, FontId::proportional(15.0)),
             (TextStyle::Body, FontId::proportional(17.0)),
             (TextStyle::Button, FontId::proportional(17.0)),
-            (TextStyle::Heading, display(25.0)),
+            (TextStyle::Heading, display(27.0)),
             (TextStyle::Monospace, FontId::monospace(14.0)),
         ]
         .into();
         // The text font has old-style digits, in which 0 looks like the letter o.
         style.drag_value_text_style = TextStyle::Monospace;
         style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 5.0);
-        style.spacing.interact_size.y = 30.0;
+        style.spacing.button_padding = Vec2::new(14.0, 6.0);
+        style.spacing.interact_size.y = 34.0;
         style.spacing.icon_width = 20.0;
         style.spacing.icon_width_inner = 11.0;
         style.spacing.menu_margin = Margin::same(8);
 
         let mut visuals = Visuals::dark();
-        visuals.panel_fill = LAKE;
-        visuals.window_fill = LAKE;
+        visuals.panel_fill = DEEP;
+        visuals.window_fill = DEEP;
         visuals.extreme_bg_color = DEEP;
-        visuals.faint_bg_color = Color32::from_rgb(0x1C, 0x39, 0x44);
+        visuals.faint_bg_color = RAISED;
         visuals.hyperlink_color = GOLD;
         visuals.selection.bg_fill = Color32::from_rgb(0x4A, 0x5C, 0x4C);
         visuals.selection.stroke = Stroke::new(1.0, GOLD);
         let widgets = &mut visuals.widgets;
         widgets.noninteractive.fg_stroke = Stroke::new(1.0, MIST);
-        widgets.noninteractive.bg_stroke = Stroke::new(1.0, SHALLOW);
+        widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
         for (widget, fill, line) in [
-            (&mut widgets.inactive, SHALLOW, Color32::TRANSPARENT),
+            (&mut widgets.inactive, CONTROL, Color32::TRANSPARENT),
             (
                 &mut widgets.hovered,
-                Color32::from_rgb(0x31, 0x57, 0x63),
+                Color32::from_rgb(0x2A, 0x49, 0x55),
                 HAZE,
             ),
             (
                 &mut widgets.active,
-                Color32::from_rgb(0x3B, 0x66, 0x73),
+                Color32::from_rgb(0x34, 0x58, 0x65),
                 GOLD,
             ),
-            (&mut widgets.open, SHALLOW, HAZE),
+            (&mut widgets.open, CONTROL, HAZE),
         ] {
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;
             widget.bg_stroke = Stroke::new(1.0, line);
             widget.fg_stroke = Stroke::new(1.5, MIST);
-            widget.corner_radius = CornerRadius::same(4);
+            widget.corner_radius = CornerRadius::same(6);
             widget.expansion = 0.0;
         }
         style.visuals = visuals;
     });
-}
-
-/// One piece of the ring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Piece {
-    Unknown,
-    Missing,
-    Warning,
-    Ready,
-}
-
-impl Piece {
-    pub fn color(self) -> Color32 {
-        match self {
-            Self::Unknown => SHALLOW,
-            Self::Missing => SCARLET,
-            Self::Warning | Self::Ready => GOLD,
-        }
-    }
-}
-
-/// A broken ring whose pieces stand for the parts of the setup. Missing pieces
-/// hang outside; the ring closes as `mended` goes from 0 to 1.
-pub fn paint_ring(painter: &Painter, center: Pos2, radius: f32, pieces: &[Piece], mended: f32) {
-    use std::f32::consts::TAU;
-    let step = TAU / pieces.len().max(1) as f32;
-    let gap = 0.17 * (1.0 - mended);
-    for (index, piece) in pieces.iter().enumerate() {
-        let start = -TAU / 4.0 + step * index as f32 + gap / 2.0;
-        let end = start + step - gap;
-        let (offset, width) = match piece {
-            Piece::Ready => (0.0, 7.0),
-            Piece::Warning | Piece::Unknown => (0.0, 3.0),
-            Piece::Missing => (9.0, 4.0),
-        };
-        let middle = f32::midpoint(start, end);
-        let shifted = center + Vec2::angled(middle) * offset;
-        let count = 48;
-        let points = (0..=count)
-            .map(|i| {
-                let angle = start + (end - start) * i as f32 / count as f32;
-                shifted + Vec2::angled(angle) * radius
-            })
-            .collect();
-        painter.line(points, PathStroke::new(width, piece.color()));
-    }
-    if mended > 0.0 {
-        let inner = Stroke::new(1.5, GOLD.gamma_multiply(mended));
-        painter.circle_stroke(center, radius - 13.0, inner);
-    }
 }

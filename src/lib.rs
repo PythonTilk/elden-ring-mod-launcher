@@ -8,5 +8,6 @@ pub mod launcher;
 pub mod mods;
 pub mod randomizer;
 pub mod report;
+mod scene;
 pub mod session;
 mod theme;

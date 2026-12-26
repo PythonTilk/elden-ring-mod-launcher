@@ -1003,7 +1003,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elden-ring-mod-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1014,6 +1014,7 @@ dependencies = [
  "egui_kittest",
  "flate2",
  "getrandom",
+ "image",
  "open",
  "postcard",
  "proptest",
@@ -1537,6 +1538,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

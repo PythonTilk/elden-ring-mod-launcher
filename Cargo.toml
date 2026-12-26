@@ -1,6 +1,6 @@
 [package]
 name = "elden-ring-mod-launcher"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Matches your Elden Ring mods to a friend's with one key and starts the game"
@@ -15,6 +15,7 @@ directories = "6.0.0"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "accesskit", "clipboard"] }
 flate2 = "1.1.11"
 getrandom = "0.4.4"
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 open = "5.4.5"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 rfd = "0.18.0"

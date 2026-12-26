@@ -32,6 +32,27 @@ one step the launcher cannot do for you, because the randomizer has its own wind
 When the ring closes, click **Play**. In the game, the host uses the Tiny Great Pot
 and friends use the Effigy of Malenia.
 
+## If the game crashes
+
+The launcher notices when the game closes soon after its start and says why, if the
+logs tell. Try these in order:
+
+1. Update me3, Seamless Co-op and the randomizer. After a game update, randomize
+   again.
+2. Click **Try compatibility mode**, or turn it on under **Settings**.
+3. Turn all mods off but one under **Mods** and start again, to find the one that
+   crashes.
+4. Click **Copy report** and ask for help with it. It has versions, mods and logs,
+   but no password.
+
+The logs are in these folders. **Open logs** opens the first one.
+
+- `%LOCALAPPDATA%\elden-ring-mod-launcher\data`: `last-start.log` and `report.txt`
+- `%LOCALAPPDATA%\garyttierney\me3\data\logs\session`: the log of me3
+
+If the launcher says that `ersc.dll` is missing, your antivirus has probably removed
+it. Look in Windows Security under Protection history.
+
 ## Good to know
 
 - A key contains settings and fingerprints of the mods, not the mods themselves.
@@ -63,7 +84,9 @@ The program is then at `target/release/elden-ring-mod-launcher.exe`.
 | `src/randomizer.rs` | Reads the randomizer's runs and options |
 | `src/ini.rs` | Edits the Seamless Co-op settings |
 | `src/game.rs` | Finds and starts the game, backs up saves |
+| `src/report.rs` | Explains failed starts and writes the report |
 | `src/launcher.rs` | State and background work |
-| `src/app.rs`, `src/theme.rs` | The window |
+| `src/app.rs`, `src/scene.rs`, `src/theme.rs` | The window |
+| `tools/paint_scene.py` | Paints the background |
 
 The fonts are Alegreya and Alegreya Sans, under the SIL Open Font License.
