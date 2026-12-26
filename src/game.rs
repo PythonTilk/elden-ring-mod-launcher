@@ -1,0 +1,317 @@
+//! Finding and starting the game, and keeping saves safe.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use zip::write::SimpleFileOptions;
+
+use crate::key::ModKind;
+use crate::mods::Mod;
+use crate::randomizer;
+
+const STEAM_APP_ID: u32 = 1_245_620;
+const GAME_EXE: &str = "eldenring.exe";
+/// Save used for modded solo play. The normal save stays untouched, because
+/// taking modded items online can lead to a ban.
+const SOLO_SAVE: &str = "ER0000-modded.sl2";
+const BACKUPS_KEPT: usize = 10;
+
+/// Looks the game up in the Steam libraries.
+pub fn find_game() -> Option<PathBuf> {
+    let steam = steamlocate::locate().ok()?;
+    let (app, library) = steam.find_app(STEAM_APP_ID).ok()??;
+    let exe = library.resolve_app_dir(&app).join("Game").join(GAME_EXE);
+    exe.is_file().then_some(exe)
+}
+
+/// Looks for me3 where its installer puts it, then on the `PATH`.
+pub fn find_me3() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "me3.exe" } else { "me3" };
+    me3_install_dir()
+        .map(|dir| dir.join("bin").join(name))
+        .into_iter()
+        .chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths)
+                .map(|dir| dir.join(name)),
+        )
+        .find(|path| path.is_file())
+}
+
+#[cfg(windows)]
+fn me3_install_dir() -> Option<PathBuf> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\garyttierney\me3")
+        .ok()?
+        .get_value::<String, _>("Install_Dir")
+        .ok()
+        .map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn me3_install_dir() -> Option<PathBuf> {
+    None
+}
+
+#[derive(Serialize)]
+struct Profile<'a> {
+    #[serde(rename = "profileVersion")]
+    version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    savefile: Option<&'a str>,
+    supports: [Supports<'a>; 1],
+    packages: Vec<Source<'a>>,
+    natives: Vec<Source<'a>>,
+}
+
+#[derive(Serialize)]
+struct Supports<'a> {
+    game: &'a str,
+}
+
+#[derive(Serialize)]
+struct Source<'a> {
+    path: &'a Path,
+}
+
+/// The me3 profile for these mods. me3 lets later packages win.
+pub fn render_profile(active: &[&Mod]) -> Result<String> {
+    let has_coop = active.iter().any(|m| m.kind == ModKind::SeamlessCoop);
+    let coop_first = active
+        .iter()
+        .filter(|m| m.kind == ModKind::SeamlessCoop)
+        .chain(active.iter().filter(|m| m.kind != ModKind::SeamlessCoop));
+    let profile = Profile {
+        version: "v1",
+        // Seamless Co-op already keeps its own save.
+        savefile: (!has_coop).then_some(SOLO_SAVE),
+        supports: [Supports { game: "eldenring" }],
+        packages: active
+            .iter()
+            .filter_map(|m| m.package.as_deref())
+            .map(|path| Source { path })
+            .collect(),
+        natives: coop_first
+            .flat_map(|m| &m.natives)
+            .map(|path| Source { path })
+            .collect(),
+    };
+    Ok(toml::to_string(&profile)?)
+}
+
+/// Starts the game with the given mods and returns the running me3 process.
+/// Its output goes to `last-start.log` in the data folder.
+pub fn play(me3: &Path, game_exe: &Path, active: &[&Mod], data_dir: &Path) -> Result<Child> {
+    let profile = data_dir.join("session.me3");
+    fs::write(&profile, render_profile(active)?).context("cannot write the me3 profile")?;
+    let log = File::create(log_path(data_dir))?;
+    let mut command = Command::new(me3);
+    command
+        .arg("launch")
+        .arg("--exe")
+        .arg(game_exe)
+        .arg("--profile")
+        .arg(&profile)
+        .current_dir(data_dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    without_console(&mut command);
+    command.spawn().context("cannot start me3")
+}
+
+pub fn log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("last-start.log")
+}
+
+#[cfg(windows)]
+fn without_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn without_console(_command: &mut Command) {}
+
+/// Starts the untouched game through Steam, with Easy Anti-Cheat.
+pub fn play_without_mods() -> Result<()> {
+    open::that(format!("steam://rungameid/{STEAM_APP_ID}")).context("cannot reach Steam")
+}
+
+/// Opens the randomizer's own window. It expects to run in its folder.
+pub fn open_randomizer(folder: &Path) -> Result<()> {
+    Command::new(folder.join(randomizer::EXE))
+        .current_dir(folder)
+        .spawn()
+        .context("cannot start the randomizer")?;
+    Ok(())
+}
+
+/// Where Elden Ring keeps its saves on Windows.
+pub fn save_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("EldenRing");
+    dir.is_dir().then_some(dir)
+}
+
+/// Packs all saves into a dated ZIP and deletes the oldest backups.
+/// Returns `None` when there is nothing to back up.
+pub fn back_up_saves(saves: &Path, backups: &Path) -> Result<Option<PathBuf>> {
+    let files: Vec<_> = walkdir::WalkDir::new(saves)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .map(walkdir::DirEntry::into_path)
+        .filter(|path| {
+            path.file_stem()
+                .is_some_and(|name| name.to_string_lossy().starts_with("ER0000"))
+                && path.extension().is_none_or(|ext| ext != "bak")
+        })
+        .collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    fs::create_dir_all(backups)?;
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let target = backups.join(format!("saves-{seconds}.zip"));
+    let partial = target.with_extension("partial");
+    let mut zip = zip::ZipWriter::new(File::create(&partial)?);
+    let options = SimpleFileOptions::default().compression_level(Some(1));
+    for path in files {
+        let name = path
+            .strip_prefix(saves)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        zip.start_file(name, options)?;
+        io::copy(&mut File::open(&path)?, &mut zip)
+            .with_context(|| format!("cannot back up {}", path.display()))?;
+    }
+    zip.finish()?.flush()?;
+    fs::rename(&partial, &target)?;
+    delete_old_backups(backups)?;
+    Ok(Some(target))
+}
+
+fn delete_old_backups(backups: &Path) -> Result<()> {
+    let mut old: Vec<PathBuf> = fs::read_dir(backups)?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("saves-")?.strip_suffix(".zip"))
+                .is_some_and(|time| time.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    old.sort();
+    let surplus = old.len().saturating_sub(BACKUPS_KEPT);
+    for path in &old[..surplus] {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// The game executable inside whatever folder the player picked.
+pub fn game_exe_in(folder: &Path) -> Result<PathBuf> {
+    [folder.join(GAME_EXE), folder.join("Game").join(GAME_EXE)]
+        .into_iter()
+        .find(|path| path.is_file())
+        .map_or_else(
+            || bail!("there is no {GAME_EXE} in {}", folder.display()),
+            Ok,
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::Fingerprint;
+    use crate::mods::Scope;
+
+    fn sample(kind: ModKind, package: Option<&str>, native: Option<&str>) -> Mod {
+        Mod {
+            id: "x".into(),
+            name: "x".into(),
+            kind,
+            nexus_id: None,
+            package: package.map(PathBuf::from),
+            natives: native.map(PathBuf::from).into_iter().collect(),
+            has_regulation: false,
+            default_scope: Scope::Everyone,
+            fingerprint: Fingerprint([0; 16]),
+        }
+    }
+
+    #[test]
+    fn profile_loads_coop_first_and_keeps_package_order() {
+        let other = sample(ModKind::Other, Some(r"C:\mods\a b"), Some(r"C:\mods\a.dll"));
+        let coop = sample(ModKind::SeamlessCoop, None, Some(r"C:\mods\ersc.dll"));
+        let random = sample(ModKind::Randomizer, Some(r"C:\mods\random"), None);
+        let text = render_profile(&[&other, &random, &coop]).unwrap();
+        let value: toml::Table = text.parse().unwrap();
+        assert_eq!(value["profileVersion"].as_str(), Some("v1"));
+        assert_eq!(value["supports"][0]["game"].as_str(), Some("eldenring"));
+        assert_eq!(value["packages"][0]["path"].as_str(), Some(r"C:\mods\a b"));
+        assert_eq!(
+            value["packages"][1]["path"].as_str(),
+            Some(r"C:\mods\random")
+        );
+        assert_eq!(
+            value["natives"][0]["path"].as_str(),
+            Some(r"C:\mods\ersc.dll")
+        );
+        assert!(!value.contains_key("savefile"));
+    }
+
+    #[test]
+    fn solo_play_uses_its_own_save() {
+        let other = sample(ModKind::Other, Some("a"), None);
+        let text = render_profile(&[&other]).unwrap();
+        assert!(text.contains(SOLO_SAVE));
+    }
+
+    #[test]
+    fn backups_hold_the_saves_and_old_ones_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("EldenRing");
+        let backups = dir.path().join("backups");
+        assert_eq!(back_up_saves(&saves, &backups).unwrap(), None);
+
+        fs::create_dir_all(saves.join("7656")).unwrap();
+        for name in ["ER0000.sl2", "ER0000.co2", "ER0000.sl2.bak"] {
+            fs::write(saves.join("7656").join(name), name).unwrap();
+        }
+        fs::create_dir_all(&backups).unwrap();
+        for time in 1_000_000_000..1_000_000_012 {
+            fs::write(backups.join(format!("saves-{time}.zip")), "old").unwrap();
+        }
+        fs::write(backups.join("saves-mine.zip"), "keep").unwrap();
+
+        let made = back_up_saves(&saves, &backups).unwrap().unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&made).unwrap()).unwrap();
+        assert_eq!(zip.len(), 2);
+        let mut content = String::new();
+        io::Read::read_to_string(&mut zip.by_name("7656/ER0000.co2").unwrap(), &mut content)
+            .unwrap();
+        assert_eq!(content, "ER0000.co2");
+        assert!(backups.join("saves-mine.zip").exists());
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), BACKUPS_KEPT + 1);
+    }
+
+    #[test]
+    fn the_game_is_found_in_either_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(game_exe_in(dir.path()).is_err());
+        fs::create_dir(dir.path().join("Game")).unwrap();
+        let exe = dir.path().join("Game").join(GAME_EXE);
+        fs::write(&exe, "x").unwrap();
+        assert_eq!(game_exe_in(dir.path()).unwrap(), exe);
+        assert_eq!(game_exe_in(&dir.path().join("Game")).unwrap(), exe);
+    }
+}

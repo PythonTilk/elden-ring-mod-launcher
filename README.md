@@ -1,1 +1,69 @@
-# elden-ring-mod-launcher
+# Elden Ring Mod Launcher
+
+Start Elden Ring with your mods, and match your setup to a friend's with one key.
+
+You point the launcher at the folder where you keep your mods. Your friend sends
+you a session key. The launcher then loads the same mods in the same order, copies
+their co-op settings and password, and tells you exactly what is still missing.
+
+## Set up
+
+1. Install [me3](https://github.com/garyttierney/me3/releases/latest). It loads the
+   mods into the game.
+2. Download your mods from Nexus into one folder, for example `C:\Mods`. ZIP files
+   are fine. The launcher unpacks them.
+   - [Seamless Co-op](https://www.nexusmods.com/eldenring/mods/510)
+   - [Item and Enemy Randomizer](https://www.nexusmods.com/eldenring/mods/428)
+3. Start the launcher and choose that folder.
+
+## Play together
+
+**Host:** if you use the randomizer, open it and randomize once. Then click
+**Create key** and send the key to your friends. It contains your co-op password,
+so send it only to them.
+
+**Friends:** paste the key and click **Use key**. If the run is randomized, there is
+one step the launcher cannot do for you, because the randomizer has its own window:
+
+1. Click **Open randomizer**.
+2. Choose **Import options** and pick `session.randomizeopt`.
+3. Click **Randomize**.
+
+When the ring closes, click **Play**. In the game, the host uses the Tiny Great Pot
+and friends use the Effigy of Malenia.
+
+## Good to know
+
+- A key contains settings and fingerprints of the mods, not the mods themselves.
+  Everyone downloads their own copy.
+- Mods that only change looks or sounds stay yours alone. You can change that for
+  each mod in the list.
+- Your saves are backed up before every modded start. The last 10 backups are in
+  `%LOCALAPPDATA%\elden-ring-mod-launcher\data\save-backups`.
+- Modded games do not connect to the official servers. Without Seamless Co-op, a
+  modded game uses its own save, `ER0000-modded.sl2`.
+- **Play without mods** starts the normal game through Steam.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs).
+
+```sh
+cargo test
+cargo build --release
+```
+
+The program is then at `target/release/elden-ring-mod-launcher.exe`.
+
+| File | What it does |
+| --- | --- |
+| `src/mods.rs` | Finds and identifies mods in the folder |
+| `src/key.rs` | Turns a setup into a key and back |
+| `src/session.rs` | Compares a setup with a key and applies it |
+| `src/randomizer.rs` | Reads the randomizer's runs and options |
+| `src/ini.rs` | Edits the Seamless Co-op settings |
+| `src/game.rs` | Finds and starts the game, backs up saves |
+| `src/launcher.rs` | State and background work |
+| `src/app.rs`, `src/theme.rs` | The window |
+
+The fonts are Alegreya and Alegreya Sans, under the SIL Open Font License.
