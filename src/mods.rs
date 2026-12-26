@@ -15,8 +15,12 @@ use crate::randomizer;
 
 pub const SEAMLESS_DLL: &str = "ersc.dll";
 pub const SEAMLESS_INI: &str = "ersc_settings.ini";
+const SEAMLESS_LAUNCHER: &str = "ersc_launcher.exe";
+/// The id of Seamless Co-op when it lies in the game folder, where its own
+/// instructions put it.
+pub const IN_GAME_FOLDER: &str = "SeamlessCoop in the game folder";
 const REGULATION: &str = "regulation.bin";
-const SEAMLESS_NEXUS_ID: u32 = 510;
+pub const SEAMLESS_NEXUS_ID: u32 = 510;
 const RANDOMIZER_NEXUS_ID: u32 = 428;
 const SEARCH_DEPTH: usize = 4;
 
@@ -119,6 +123,9 @@ pub struct Storage {
     pub unsupported_archives: Vec<String>,
     /// Folders in which no mod was found.
     pub ignored: Vec<String>,
+    /// Folders with parts of Seamless Co-op, but without the DLL that does the
+    /// work. Antivirus programs are known to remove it.
+    pub co_op_without_dll: Vec<String>,
 }
 
 pub fn scan(storage: &Path, hashes: &mut HashCache) -> Result<Storage> {
@@ -128,6 +135,17 @@ pub fn scan(storage: &Path, hashes: &mut HashCache) -> Result<Storage> {
     entries.sort_by_key(|entry| entry.file_name().to_ascii_lowercase());
 
     let mut found = Storage::default();
+    // Some players pick the folder of one mod instead of the one around it.
+    let own_name = storage.file_name().unwrap_or(storage.as_os_str());
+    let own_name = own_name.to_string_lossy();
+    if storage.join(randomizer::EXE).is_file() {
+        inspect(storage, &own_name, hashes, &mut found)?;
+        return Ok(found);
+    }
+    let loose_dll = storage.join(SEAMLESS_DLL);
+    if loose_dll.is_file() {
+        found.mods.push(seamless(&own_name, loose_dll, hashes)?);
+    }
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -135,10 +153,7 @@ pub fn scan(storage: &Path, hashes: &mut HashCache) -> Result<Storage> {
             continue;
         }
         if path.is_dir() {
-            match inspect(&path, &name, hashes)? {
-                Some(found_mod) => found.mods.push(found_mod),
-                None => found.ignored.push(name),
-            }
+            inspect(&path, &name, hashes, &mut found)?;
             continue;
         }
         match extension(&path).as_str() {
@@ -146,10 +161,34 @@ pub fn scan(storage: &Path, hashes: &mut HashCache) -> Result<Storage> {
             "7z" | "rar" if !path.with_extension("").is_dir() => {
                 found.unsupported_archives.push(name);
             }
+            "exe" if file_name_is(&path, SEAMLESS_LAUNCHER) => found.co_op_without_dll.push(name),
             _ => {}
         }
     }
+    if found.has_co_op() {
+        found.co_op_without_dll.clear();
+    }
     Ok(found)
+}
+
+impl Storage {
+    fn has_co_op(&self) -> bool {
+        self.mods.iter().any(|m| m.kind == ModKind::SeamlessCoop)
+    }
+}
+
+/// Adds Seamless Co-op from the game folder if the mod folder has none.
+pub fn add_co_op_from_game(
+    storage: &mut Storage,
+    game_dir: &Path,
+    hashes: &mut HashCache,
+) -> Result<()> {
+    let dll = game_dir.join("SeamlessCoop").join(SEAMLESS_DLL);
+    if !storage.has_co_op() && dll.is_file() {
+        storage.mods.push(seamless(IN_GAME_FOLDER, dll, hashes)?);
+        storage.co_op_without_dll.clear();
+    }
+    Ok(())
 }
 
 fn extension(path: &Path) -> String {
@@ -163,7 +202,22 @@ fn file_name_is(path: &Path, expected: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(expected))
 }
 
-fn inspect(folder: &Path, id: &str, hashes: &mut HashCache) -> Result<Option<Mod>> {
+fn seamless(id: &str, dll: PathBuf, hashes: &mut HashCache) -> Result<Mod> {
+    Ok(Mod {
+        id: id.to_owned(),
+        name: "Seamless Co-op".to_owned(),
+        kind: ModKind::SeamlessCoop,
+        nexus_id: Some(SEAMLESS_NEXUS_ID),
+        fingerprint: hashes.of_files(&[("ersc.dll".to_owned(), dll.clone())])?,
+        package: None,
+        natives: vec![dll],
+        has_regulation: false,
+        default_scope: Scope::Everyone,
+    })
+}
+
+/// Adds what is in this folder to `found`.
+fn inspect(folder: &Path, id: &str, hashes: &mut HashCache, found: &mut Storage) -> Result<()> {
     // Breadth first, so the outermost match wins.
     let mut entries: Vec<_> = WalkDir::new(folder)
         .max_depth(SEARCH_DEPTH)
@@ -181,20 +235,11 @@ fn inspect(folder: &Path, id: &str, hashes: &mut HashCache) -> Result<Option<Mod
     };
     let nexus = parse_nexus_name(id);
 
-    if let Some(dll) = find_file(SEAMLESS_DLL) {
-        return Ok(Some(Mod {
-            id: id.to_owned(),
-            name: "Seamless Co-op".to_owned(),
-            kind: ModKind::SeamlessCoop,
-            nexus_id: Some(SEAMLESS_NEXUS_ID),
-            fingerprint: hashes.of_files(&[("ersc.dll".to_owned(), dll.clone())])?,
-            package: None,
-            natives: vec![dll],
-            has_regulation: false,
-            default_scope: Scope::Everyone,
-        }));
+    // Some players keep Seamless Co-op inside the randomizer's folder.
+    let co_op = find_file(SEAMLESS_DLL);
+    if let Some(dll) = &co_op {
+        found.mods.push(seamless(id, dll.clone(), hashes)?);
     }
-
     if let Some(exe) = find_file(randomizer::EXE) {
         let root = exe.parent().unwrap_or(folder).to_path_buf();
         let program_files = [randomizer::EXE, "RandomizerCommon.dll"]
@@ -202,8 +247,12 @@ fn inspect(folder: &Path, id: &str, hashes: &mut HashCache) -> Result<Option<Mod
             .into_iter()
             .filter(|(_, path)| path.is_file())
             .collect::<Vec<_>>();
-        return Ok(Some(Mod {
-            id: id.to_owned(),
+        found.mods.push(Mod {
+            id: if co_op.is_some() {
+                format!("{id} (randomizer)")
+            } else {
+                id.to_owned()
+            },
             name: "Item and Enemy Randomizer".to_owned(),
             kind: ModKind::Randomizer,
             nexus_id: Some(RANDOMIZER_NEXUS_ID),
@@ -212,7 +261,18 @@ fn inspect(folder: &Path, id: &str, hashes: &mut HashCache) -> Result<Option<Mod
             natives: randomizer_natives(&root),
             package: Some(root),
             default_scope: Scope::Everyone,
-        }));
+        });
+        return Ok(());
+    }
+    if co_op.is_some() {
+        return Ok(());
+    }
+    if find_file(SEAMLESS_LAUNCHER)
+        .or_else(|| find_file(SEAMLESS_INI))
+        .is_some()
+    {
+        found.co_op_without_dll.push(id.to_owned());
+        return Ok(());
     }
 
     let package = entries
@@ -228,7 +288,8 @@ fn inspect(folder: &Path, id: &str, hashes: &mut HashCache) -> Result<Option<Mod
         .filter(|path| !is_loader_file(folder, path))
         .collect();
     if package.is_none() && natives.is_empty() {
-        return Ok(None);
+        found.ignored.push(id.to_owned());
+        return Ok(());
     }
 
     let mut files = Vec::new();
@@ -244,7 +305,7 @@ fn inspect(folder: &Path, id: &str, hashes: &mut HashCache) -> Result<Option<Mod
         let name = native.file_name().unwrap_or_default().to_string_lossy();
         files.push((format!("dll:{}", name.to_lowercase()), native.clone()));
     }
-    Ok(Some(Mod {
+    found.mods.push(Mod {
         id: id.to_owned(),
         name: nexus.name,
         kind: ModKind::Other,
@@ -260,7 +321,8 @@ fn inspect(folder: &Path, id: &str, hashes: &mut HashCache) -> Result<Option<Mod
         } else {
             Scope::Everyone
         },
-    }))
+    });
+    Ok(())
 }
 
 /// The randomizer's own launch button loads these two as well.
@@ -521,6 +583,62 @@ mod tests {
         );
         assert!(found.mods[3].has_regulation);
         assert_eq!(found.ignored, ["e notes"]);
+    }
+
+    #[test]
+    fn a_co_op_folder_without_its_dll_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Coop/ersc_launcher.exe", "exe");
+        write(root, "Coop/SeamlessCoop/ersc_settings.ini", "x");
+        let found = scan_dir(root);
+        assert_eq!(found.mods, []);
+        assert_eq!(found.co_op_without_dll, ["Coop"]);
+        assert_eq!(found.ignored, Vec::<String>::new());
+
+        // Loose files count as well, as do both parts in separate places.
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "ersc_launcher.exe", "exe");
+        assert_eq!(scan_dir(dir.path()).co_op_without_dll.len(), 1);
+        write(dir.path(), "SeamlessCoop/ersc.dll", "dll");
+        let found = scan_dir(dir.path());
+        assert_eq!(found.mods.len(), 1);
+        assert_eq!(found.co_op_without_dll, Vec::<String>::new());
+    }
+
+    #[test]
+    fn co_op_inside_the_randomizer_folder_does_not_hide_the_randomizer() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "randomizer/EldenRingRandomizer.exe", "exe");
+        write(dir.path(), "randomizer/SeamlessCoop/ersc.dll", "dll");
+        let kinds: Vec<_> = scan_dir(dir.path()).mods.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [ModKind::SeamlessCoop, ModKind::Randomizer]);
+    }
+
+    #[test]
+    fn the_chosen_folder_may_be_the_mod_itself() {
+        for file in ["ersc.dll", "EldenRingRandomizer.exe"] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), file, "x");
+            write(dir.path(), "dll/readme.txt", "x");
+            assert_eq!(scan_dir(dir.path()).mods.len(), 1, "{file}");
+        }
+    }
+
+    #[test]
+    fn co_op_installed_in_the_game_folder_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "Game/ersc_launcher.exe", "exe");
+        write(dir.path(), "Game/SeamlessCoop/ersc.dll", "dll");
+        let mut storage = Storage::default();
+        let game = dir.path().join("Game");
+        add_co_op_from_game(&mut storage, &game, &mut HashCache::default()).unwrap();
+        assert_eq!(storage.mods.len(), 1);
+        assert_eq!(storage.mods[0].id, IN_GAME_FOLDER);
+
+        // The player's own mod folder comes first.
+        add_co_op_from_game(&mut storage, &game, &mut HashCache::default()).unwrap();
+        assert_eq!(storage.mods.len(), 1);
     }
 
     #[test]

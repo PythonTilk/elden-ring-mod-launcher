@@ -29,8 +29,59 @@ pub fn find_game() -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
+/// A me3 version such as 0.14.0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub u32, pub u32, pub u32);
+
+impl Version {
+    /// Reads the output of `me3 --version`.
+    fn parse(text: &str) -> Option<Self> {
+        let number = text.split_whitespace().nth(1)?;
+        let number = number.split(['-', '+']).next()?;
+        let mut parts = number.split('.').map(|part| part.parse().ok());
+        Some(Self(parts.next()??, parts.next()??, parts.next()??))
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// The installed me3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loader {
+    pub path: PathBuf,
+    pub version: Option<Version>,
+}
+
+impl Loader {
+    /// Whether this me3 can leave the game's memory management alone.
+    pub fn can_be_compatible(&self) -> bool {
+        self.version >= Some(Version(0, 10, 0))
+    }
+}
+
+pub fn find_loader() -> Option<Loader> {
+    let path = find_me3()?;
+    let mut command = Command::new(&path);
+    command.arg("--version").stdin(Stdio::null());
+    without_console(&mut command);
+    let version = command
+        .output()
+        .ok()
+        .and_then(|output| Version::parse(&String::from_utf8_lossy(&output.stdout)));
+    Some(Loader { path, version })
+}
+
+/// Elden Mod Loader and others hook in with this file, also when me3 runs.
+pub fn has_other_loader(game_exe: &Path) -> bool {
+    game_exe.with_file_name("dinput8.dll").is_file()
+}
+
 /// Looks for me3 where its installer puts it, then on the `PATH`.
-pub fn find_me3() -> Option<PathBuf> {
+fn find_me3() -> Option<PathBuf> {
     let name = if cfg!(windows) { "me3.exe" } else { "me3" };
     me3_install_dir()
         .map(|dir| dir.join("bin").join(name))
@@ -108,7 +159,16 @@ pub fn render_profile(active: &[&Mod]) -> Result<String> {
 
 /// Starts the game with the given mods and returns the running me3 process.
 /// Its output goes to `last-start.log` in the data folder.
-pub fn play(me3: &Path, game_exe: &Path, active: &[&Mod], data_dir: &Path) -> Result<Child> {
+///
+/// `compatible` leaves the game's memory management as it is. me3 replaces it
+/// to give mods more memory, which crashes some versions of the game.
+pub fn play(
+    me3: &Path,
+    game_exe: &Path,
+    active: &[&Mod],
+    data_dir: &Path,
+    compatible: bool,
+) -> Result<Child> {
     let profile = data_dir.join("session.me3");
     fs::write(&profile, render_profile(active)?).context("cannot write the me3 profile")?;
     let log = File::create(log_path(data_dir))?;
@@ -119,6 +179,7 @@ pub fn play(me3: &Path, game_exe: &Path, active: &[&Mod], data_dir: &Path) -> Re
         .arg(game_exe)
         .arg("--profile")
         .arg(&profile)
+        .args(compatible.then_some("--no-mem-patch"))
         .current_dir(data_dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -233,6 +294,17 @@ mod tests {
     use super::*;
     use crate::key::Fingerprint;
     use crate::mods::Scope;
+
+    #[test]
+    fn me3_versions_are_read_and_compared() {
+        let version = Version::parse("me3 0.14.0\n").unwrap();
+        assert_eq!(version, Version(0, 14, 0));
+        assert_eq!(version.to_string(), "0.14.0");
+        assert!(version > Version(0, 9, 12));
+        assert_eq!(Version::parse("me3 1.2.3-rc.1"), Some(Version(1, 2, 3)));
+        assert_eq!(Version::parse("me3"), None);
+        assert_eq!(Version::parse("me3 one.two.three"), None);
+    }
 
     fn sample(kind: ModKind, package: Option<&str>, native: Option<&str>) -> Mod {
         Mod {

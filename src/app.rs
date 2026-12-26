@@ -109,6 +109,11 @@ impl App {
                 Fix::GetLoader => launcher.open(ME3_DOWNLOAD),
                 Fix::Download(id) => launcher.open(format!("{NEXUS_MODS}{id}?tab=files")),
                 Fix::OpenRandomizer => launcher.open_randomizer(),
+                Fix::OpenGameFolder => {
+                    if let Some(dir) = launcher.game_dir().map(std::path::Path::to_path_buf) {
+                        launcher.open(dir);
+                    }
+                }
             },
             Action::Enable(id, enabled) => {
                 launcher.change_choice(&id, |choice| choice.enabled = enabled);
@@ -234,7 +239,7 @@ impl App {
     fn notice(ui: &mut Ui, notice: &Notice, actions: &mut Vec<Action>) {
         let (text, color) = match notice {
             Notice::Good(text) => (text, GOLD),
-            Notice::Bad(text) => (text, SCARLET),
+            Notice::Bad(text) | Notice::Closed { text, .. } => (text, SCARLET),
         };
         Frame::new()
             .fill(DEEP)
@@ -663,6 +668,7 @@ fn fix_name(fix: &Fix) -> &'static str {
         Fix::GetLoader => "Download me3",
         Fix::Download(_) => "Open on Nexus",
         Fix::OpenRandomizer => "Open randomizer",
+        Fix::OpenGameFolder => "Open game folder",
     }
 }
 

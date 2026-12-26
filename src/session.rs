@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::game::Version;
 use crate::ini::{Ini, PASSWORD_KEY, Setting};
 use crate::key::{Fingerprint, ModKind, SessionKey, SharedMod};
-use crate::mods::{Mod, Scope, Storage};
+use crate::mods::{Mod, SEAMLESS_NEXUS_ID, Scope, Storage};
 use crate::randomizer::{self, OptionsFile};
+
+/// The me3 this launcher was checked with. It knows the changes of Elden Ring
+/// 1.17, with which players reported crashes in me3 0.12 and 0.13.
+const CURRENT_LOADER: Version = Version(0, 14, 0);
 
 /// What the player chose for one mod. The list order is the load order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +237,7 @@ pub enum Fix {
     GetLoader,
     Download(u32),
     OpenRandomizer,
+    OpenGameFolder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +265,9 @@ impl Check {
 pub struct Environment {
     pub game: Option<Fingerprint>,
     pub has_loader: bool,
+    pub loader_version: Option<Version>,
+    /// Another mod loader sits in the game folder.
+    pub other_loader: bool,
 }
 
 pub fn check(
@@ -274,14 +283,7 @@ pub fn check(
         },
         Check {
             part: Part::Loader,
-            problems: if environment.has_loader {
-                vec![]
-            } else {
-                vec![blocking(
-                    "me3 is not installed. It loads the mods into the game",
-                    Some(Fix::GetLoader),
-                )]
-            },
+            problems: check_loader(environment),
         },
         Check {
             part: Part::Mods,
@@ -307,6 +309,39 @@ fn blocking(text: impl Into<String>, fix: Option<Fix>) -> Problem {
         text: text.into(),
         fix,
         only_warning: false,
+    }
+}
+
+fn check_loader(environment: Environment) -> Vec<Problem> {
+    if !environment.has_loader {
+        return vec![blocking(
+            "me3 is not installed. It loads the mods into the game",
+            Some(Fix::GetLoader),
+        )];
+    }
+    let mut problems = vec![];
+    if let Some(version) = environment.loader_version
+        && version < CURRENT_LOADER
+    {
+        problems.push(warning(
+            format!("me3 {version} is old. Newer Elden Ring versions can crash with it"),
+            Some(Fix::GetLoader),
+        ));
+    }
+    if environment.other_loader {
+        problems.push(warning(
+            "dinput8.dll in the game folder belongs to another mod loader and can crash the \
+             game. Move it somewhere else",
+            Some(Fix::OpenGameFolder),
+        ));
+    }
+    problems
+}
+
+fn warning(text: impl Into<String>, fix: Option<Fix>) -> Problem {
+    Problem {
+        only_warning: true,
+        ..blocking(text, fix)
     }
 }
 
@@ -351,7 +386,18 @@ fn check_mods(storage: &Storage, active: &[&Mod], key: Option<&SessionKey>) -> V
             }
         })
         .collect();
-    if key.is_none() && active.is_empty() {
+    if of_kind(active, ModKind::SeamlessCoop).is_none()
+        && let Some(folder) = storage.co_op_without_dll.first()
+    {
+        problems.push(blocking(
+            format!(
+                "Seamless Co-op is incomplete: ersc.dll is missing ({folder}). Your \
+                 antivirus may have removed it. Look in Windows Security under Protection \
+                 history, or download the mod again"
+            ),
+            Some(Fix::Download(SEAMLESS_NEXUS_ID)),
+        ));
+    } else if key.is_none() && active.is_empty() {
         problems.push(blocking("No mod is turned on", None));
     }
     let regulations: Vec<&str> = active
@@ -431,6 +477,8 @@ mod tests {
     const READY: Environment = Environment {
         game: Some(GAME),
         has_loader: true,
+        loader_version: Some(CURRENT_LOADER),
+        other_loader: false,
     };
 
     /// One player's PC, as far as the launcher is concerned.
@@ -636,5 +684,30 @@ mod tests {
                     .text
                     .contains("Only those of Item and Enemy Randomizer will work")
         }));
+    }
+
+    #[test]
+    fn an_old_or_second_loader_is_only_a_warning() {
+        let environment = Environment {
+            loader_version: Some(Version(0, 13, 0)),
+            other_loader: true,
+            ..READY
+        };
+        let problems = check_loader(environment);
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().all(|problem| problem.only_warning));
+        assert_eq!(check_loader(READY), []);
+    }
+
+    #[test]
+    fn co_op_without_its_dll_stops_the_start() {
+        let storage = Storage {
+            co_op_without_dll: vec!["Coop".to_owned()],
+            ..Storage::default()
+        };
+        let problems = check_mods(&storage, &[], None);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].text.contains("ersc.dll"));
+        assert!(!problems[0].only_warning);
     }
 }

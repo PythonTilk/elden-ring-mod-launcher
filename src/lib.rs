@@ -7,5 +7,6 @@ pub mod key;
 pub mod launcher;
 pub mod mods;
 pub mod randomizer;
+pub mod report;
 pub mod session;
 mod theme;
