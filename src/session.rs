@@ -264,6 +264,8 @@ impl Check {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Environment {
     pub game: Option<Fingerprint>,
+    /// Whether these mods need me3 at all.
+    pub needs_loader: bool,
     pub has_loader: bool,
     pub loader_version: Option<Version>,
     /// Another mod loader sits in the game folder.
@@ -279,11 +281,7 @@ pub fn check(
     let mut checks = vec![
         Check {
             part: Part::Game,
-            problems: check_game(environment.game, key),
-        },
-        Check {
-            part: Part::Loader,
-            problems: check_loader(environment),
+            problems: check_game(environment, key),
         },
         Check {
             part: Part::Mods,
@@ -294,6 +292,21 @@ pub fn check(
             problems: check_settings(active),
         },
     ];
+    if environment.needs_loader {
+        let mut problems = check_loader(environment);
+        if matches!(active, [only] if only.kind == ModKind::SeamlessCoop) {
+            problems.push(warning(
+                "Put ersc_launcher.exe next to the SeamlessCoop folder. It comes with Seamless \
+                 Co-op and is the recommended way to start it. Until then, me3 is used",
+                None,
+            ));
+        }
+        let loader = Check {
+            part: Part::Loader,
+            problems,
+        };
+        checks.insert(1, loader);
+    }
     let randomizer = of_kind(active, ModKind::Randomizer);
     if randomizer.is_some() || key.is_some_and(|key| key.randomizer.is_some()) {
         checks.push(Check {
@@ -319,13 +332,38 @@ fn check_loader(environment: Environment) -> Vec<Problem> {
             Some(Fix::GetLoader),
         )];
     }
-    let mut problems = vec![];
-    if let Some(version) = environment.loader_version
-        && version < CURRENT_LOADER
-    {
-        problems.push(warning(
+    match environment.loader_version {
+        Some(version) if version < CURRENT_LOADER => vec![warning(
             format!("me3 {version} is old. Newer Elden Ring versions can crash with it"),
             Some(Fix::GetLoader),
+        )],
+        _ => vec![],
+    }
+}
+
+fn warning(text: impl Into<String>, fix: Option<Fix>) -> Problem {
+    Problem {
+        only_warning: true,
+        ..blocking(text, fix)
+    }
+}
+
+fn check_game(environment: Environment, key: Option<&SessionKey>) -> Vec<Problem> {
+    let Some(game) = environment.game else {
+        return vec![blocking(
+            "Elden Ring was not found on this PC",
+            Some(Fix::ChooseGame),
+        )];
+    };
+    let mut problems = vec![];
+    if key
+        .and_then(|key| key.game)
+        .is_some_and(|theirs| theirs != game)
+    {
+        problems.push(warning(
+            "Your friend plays another version of Elden Ring. Update the game in Steam on both \
+             PCs",
+            None,
         ));
     }
     if environment.other_loader {
@@ -336,35 +374,6 @@ fn check_loader(environment: Environment) -> Vec<Problem> {
         ));
     }
     problems
-}
-
-fn warning(text: impl Into<String>, fix: Option<Fix>) -> Problem {
-    Problem {
-        only_warning: true,
-        ..blocking(text, fix)
-    }
-}
-
-fn check_game(game: Option<Fingerprint>, key: Option<&SessionKey>) -> Vec<Problem> {
-    let Some(game) = game else {
-        return vec![blocking(
-            "Elden Ring was not found on this PC",
-            Some(Fix::ChooseGame),
-        )];
-    };
-    if key
-        .and_then(|key| key.game)
-        .is_some_and(|theirs| theirs != game)
-    {
-        return vec![Problem {
-            text: "Your friend plays another version of Elden Ring. Update the game in Steam on \
-                   both PCs"
-                .to_owned(),
-            fix: None,
-            only_warning: true,
-        }];
-    }
-    vec![]
 }
 
 fn check_mods(storage: &Storage, active: &[&Mod], key: Option<&SessionKey>) -> Vec<Problem> {
@@ -476,6 +485,7 @@ mod tests {
     const GAME: Fingerprint = Fingerprint([1; 16]);
     const READY: Environment = Environment {
         game: Some(GAME),
+        needs_loader: true,
         has_loader: true,
         loader_version: Some(CURRENT_LOADER),
         other_loader: false,
@@ -638,7 +648,11 @@ mod tests {
         let mut player = Player::new("v1");
         player.randomize("seed:1");
         let active = player.active(None);
-        let checks = check(Environment::default(), &player.storage, &active, None);
+        let environment = Environment {
+            needs_loader: true,
+            ..Environment::default()
+        };
+        let checks = check(environment, &player.storage, &active, None);
         assert!(!checks[0].is_ok());
         assert!(!checks[1].is_ok());
         assert!(!can_play(&checks));
@@ -693,10 +707,34 @@ mod tests {
             other_loader: true,
             ..READY
         };
-        let problems = check_loader(environment);
-        assert_eq!(problems.len(), 2);
-        assert!(problems.iter().all(|problem| problem.only_warning));
+        for problems in [check_loader(environment), check_game(environment, None)] {
+            assert_eq!(problems.len(), 1);
+            assert!(problems[0].only_warning);
+        }
         assert_eq!(check_loader(READY), []);
+        assert_eq!(check_game(READY, None), []);
+    }
+
+    #[test]
+    fn me3_is_not_asked_for_when_it_is_not_used() {
+        let environment = Environment {
+            needs_loader: false,
+            has_loader: false,
+            ..READY
+        };
+        let checks = check(environment, &Storage::default(), &[], None);
+        assert!(checks.iter().all(|check| check.part != Part::Loader));
+    }
+
+    #[test]
+    fn co_op_alone_asks_for_its_own_launcher() {
+        let player = Player::new("v1");
+        let mut active = player.active(None);
+        active.retain(|m| m.kind == ModKind::SeamlessCoop);
+        let checks = check(READY, &player.storage, &active, None);
+        let problems = &checks[1].problems;
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].only_warning && problems[0].text.contains("ersc_launcher.exe"));
     }
 
     #[test]

@@ -15,4 +15,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked --lib windows_records_a_crash -- --ignored --nocapture
       - run: cargo build --locked --release

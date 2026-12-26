@@ -3,11 +3,13 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use crate::crash::{self, Crash};
 use crate::game::{self, Loader};
-use crate::mods::Storage;
+use crate::mods::{SEAMLESS_DLL, SEAMLESS_LAUNCHER, SEAMLESS_NEXUS_ID, Storage};
 use crate::randomizer;
+use crate::session::Fix;
 
 /// Lines of each log that go into the report. Chat programs cut long text.
 const LOG_LINES: usize = 120;
@@ -46,6 +48,86 @@ pub fn explain(log: &str) -> Option<&'static str> {
     )
 }
 
+/// All that is known about a game that has closed.
+#[derive(Debug, Default)]
+pub struct Evidence<'a> {
+    pub log: &'a str,
+    pub played: Duration,
+    /// Whether the program that started the game reported success.
+    pub success: bool,
+    pub crash: Option<Crash>,
+    pub steam_runs: Option<bool>,
+    pub used_me3: bool,
+    /// When Seamless Co-op and the game were built.
+    pub co_op_built: Option<u32>,
+    pub game_built: Option<u32>,
+}
+
+/// What to tell the player when the game closed on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub text: String,
+    pub fix: Option<Fix>,
+    /// Whether me3's compatibility mode could help.
+    pub try_compatible: bool,
+}
+
+pub fn judge(evidence: &Evidence) -> Verdict {
+    let seconds = evidence.played.as_secs();
+    let mut text = if seconds < 2 {
+        "The game did not start.".to_owned()
+    } else if seconds < 120 {
+        format!("The game closed after {seconds} seconds.")
+    } else {
+        format!("The game crashed after {} minutes.", seconds / 60)
+    };
+    let mut fix = None;
+    let mut try_compatible = false;
+    let module = evidence.crash.as_ref().map(|crash| crash.module.as_str());
+    if let Some(crash) = &evidence.crash {
+        text = format!(
+            "{text} Windows recorded a crash in {} (code {}).",
+            crash.module, crash.code
+        );
+    }
+    let is_co_op_older = evidence.co_op_built < evidence.game_built;
+    let dates = match (evidence.co_op_built, evidence.game_built) {
+        (Some(co_op), Some(game)) if is_co_op_older => format!(
+            " Yours was built on {}, but your game on {}.",
+            crash::date(co_op),
+            crash::date(game)
+        ),
+        _ => String::new(),
+    };
+    let in_co_op = module.is_some_and(|name| name.eq_ignore_ascii_case(SEAMLESS_DLL));
+    if evidence.steam_runs == Some(false) {
+        text += " Steam is not running. Start Steam, log in and try again.";
+    } else if in_co_op || (!dates.is_empty() && explain(evidence.log).is_none()) {
+        text = format!(
+            "{text} Seamless Co-op probably does not fit your version of Elden Ring.{dates} \
+             Download its newest version."
+        );
+        fix = Some(Fix::Download(SEAMLESS_NEXUS_ID));
+    } else if let Some(reason) = explain(evidence.log) {
+        text = format!("{text} {reason}");
+        try_compatible = evidence.used_me3;
+    } else if !evidence.success {
+        text = format!("{text}\n{}", last_lines(evidence.log, 4));
+        try_compatible = evidence.used_me3;
+    } else if module.is_some() {
+        text += " A mod for another version of the game can cause this. Update your mods.";
+        try_compatible = evidence.used_me3;
+    } else {
+        text += " Neither Windows nor the logs name a reason.";
+        try_compatible = evidence.used_me3;
+    }
+    Verdict {
+        text,
+        fix,
+        try_compatible,
+    }
+}
+
 /// Where me3 writes its log for the launcher's profile.
 fn me3_log_dir() -> Option<PathBuf> {
     let dirs = directories::ProjectDirs::from("com.github", "garyttierney", "me3")?;
@@ -67,17 +149,21 @@ fn newest_log(folder: &Path, since: Option<SystemTime>) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-/// Everything that was logged about the last start, oldest first.
-pub fn read_logs(data_dir: &Path, since: Option<SystemTime>) -> String {
-    let own = Some(game::log_path(data_dir));
-    let me3 = me3_log_dir().and_then(|dir| newest_log(&dir, since));
-    [own, me3]
-        .into_iter()
-        .flatten()
-        .filter_map(|path| fs::read(path).ok())
-        .map(|bytes| without_colors(&String::from_utf8_lossy(&bytes)))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The output of whatever started the game last.
+pub fn read_log(data_dir: &Path) -> String {
+    read_plain(&game::log_path(data_dir)).unwrap_or_default()
+}
+
+/// me3's own log of a start at `since`.
+pub fn read_me3_log(since: SystemTime) -> String {
+    me3_log_dir()
+        .and_then(|dir| newest_log(&dir, Some(since)))
+        .and_then(|path| read_plain(&path).ok())
+        .unwrap_or_default()
+}
+
+fn read_plain(path: &Path) -> std::io::Result<String> {
+    fs::read(path).map(|bytes| without_colors(&String::from_utf8_lossy(&bytes)))
 }
 
 /// What the report is about.
@@ -89,6 +175,8 @@ pub struct Facts<'a> {
     pub game_exe: Option<&'a Path>,
     pub loader: Option<&'a Loader>,
     pub compatible: bool,
+    /// Whether Seamless Co-op's own launcher starts the game.
+    pub own_start: bool,
 }
 
 /// A report without the co-op password and the player's Windows name.
@@ -110,6 +198,11 @@ fn fill(text: &mut String, facts: &Facts) -> std::fmt::Result {
             .and_then(|bytes| exe_version(&bytes))
             .unwrap_or_else(|| "unknown version".to_owned())
     };
+    let built = |path: &Path| {
+        crash::build_time(path).map_or("on an unknown date".to_owned(), |time| {
+            format!("on {}", crash::date(time))
+        })
+    };
     writeln!(
         text,
         "Elden Ring Mod Launcher {}",
@@ -127,9 +220,27 @@ fn fill(text: &mut String, facts: &Facts) -> std::fmt::Result {
         None => writeln!(text, "me3: not found")?,
     }
     writeln!(text, "Compatibility mode: {}", facts.compatible)?;
+    let starter = if facts.own_start {
+        SEAMLESS_LAUNCHER
+    } else {
+        "me3"
+    };
+    writeln!(text, "Starts with: {starter}")?;
+    let steam = match game::is_steam_running() {
+        Some(true) => "running",
+        Some(false) => "not running",
+        None => "unknown",
+    };
+    writeln!(text, "Steam: {steam}")?;
     match facts.game_exe {
         Some(exe) => {
-            writeln!(text, "Game: {} at {}", version(exe), exe.display())?;
+            writeln!(
+                text,
+                "Game: {}, built {}, at {}",
+                version(exe),
+                built(exe),
+                exe.display()
+            )?;
             let folder = exe.parent().unwrap_or(exe);
             writeln!(
                 text,
@@ -152,7 +263,13 @@ fn fill(text: &mut String, facts: &Facts) -> std::fmt::Result {
         };
         writeln!(text, "[{on}] {} ({})", found.name, found.id)?;
         for native in &found.natives {
-            writeln!(text, "    DLL {}, {}", native.display(), version(native))?;
+            writeln!(
+                text,
+                "    DLL {}, {}, built {}",
+                native.display(),
+                version(native),
+                built(native)
+            )?;
         }
         if let Some(package) = &found.package {
             writeln!(text, "    files {}", package.display())?;
@@ -171,21 +288,28 @@ fn fill(text: &mut String, facts: &Facts) -> std::fmt::Result {
         }
     }
 
-    let read = |path: PathBuf| {
-        fs::read(path).map(|bytes| without_colors(&String::from_utf8_lossy(&bytes)))
-    };
-    let mut sections = vec![
-        ("Profile", facts.data_dir.join("session.me3")),
-        ("Last start", game::log_path(facts.data_dir)),
-    ];
-    sections.extend(
-        me3_log_dir()
-            .and_then(|dir| newest_log(&dir, None))
-            .map(|path| ("me3 log", path)),
-    );
+    writeln!(text, "\n== Last crash on record in Windows")?;
+    match crash::last_crash(game::GAME_EXE, Duration::from_hours(24)) {
+        Some(crash) => writeln!(
+            text,
+            "{} UTC: {} {}, code {}, offset {}",
+            crash.time, crash.module, crash.module_version, crash.code, crash.offset
+        )?,
+        None => writeln!(text, "none in the last 24 hours")?,
+    }
+
+    let mut sections = vec![("Last start", game::log_path(facts.data_dir))];
+    if !facts.own_start {
+        sections.insert(0, ("Profile", facts.data_dir.join("session.me3")));
+        sections.extend(
+            me3_log_dir()
+                .and_then(|dir| newest_log(&dir, None))
+                .map(|path| ("me3 log", path)),
+        );
+    }
     for (title, path) in sections {
         writeln!(text, "\n== {title}: {}", path.display())?;
-        match read(path) {
+        match read_plain(&path) {
             Ok(log) => writeln!(text, "{}", last_lines(&log, LOG_LINES))?,
             Err(error) => writeln!(text, "({error})")?,
         }
@@ -272,6 +396,82 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_game_is_judged_by_all_evidence() {
+        let crash = |module: &str| Crash {
+            time: String::new(),
+            module: module.to_owned(),
+            module_version: String::new(),
+            code: "c0000005".to_owned(),
+            offset: String::new(),
+        };
+        let quiet = || Evidence {
+            log: "INFO loaded native",
+            played: Duration::from_secs(9),
+            success: true,
+            used_me3: true,
+            ..Evidence::default()
+        };
+
+        let verdict = judge(&quiet());
+        assert_eq!(
+            verdict.text,
+            "The game closed after 9 seconds. Neither Windows nor the logs name a reason."
+        );
+        assert!(verdict.try_compatible && verdict.fix.is_none());
+
+        let verdict = judge(&Evidence {
+            crash: Some(crash("ERSC.dll")),
+            ..quiet()
+        });
+        assert!(verdict.text.contains("a crash in ERSC.dll (code c0000005)"));
+        assert_eq!(verdict.fix, Some(Fix::Download(SEAMLESS_NEXUS_ID)));
+        assert!(!verdict.try_compatible);
+
+        let verdict = judge(&Evidence {
+            co_op_built: Some(1_760_000_000),
+            game_built: Some(1_790_000_000),
+            ..quiet()
+        });
+        assert!(
+            verdict
+                .text
+                .contains("built on 2025-10-09, but your game on 2026-09-21")
+        );
+        assert_eq!(verdict.fix, Some(Fix::Download(SEAMLESS_NEXUS_ID)));
+
+        // Without co-op there is nothing to compare.
+        let verdict = judge(&Evidence {
+            crash: Some(crash("eldenring.exe")),
+            game_built: Some(1_790_000_000),
+            ..quiet()
+        });
+        assert!(
+            verdict.text.contains("Update your mods"),
+            "{}",
+            verdict.text
+        );
+
+        let verdict = judge(&Evidence {
+            log: "Error: Steam is required to run this game",
+            played: Duration::ZERO,
+            success: false,
+            ..quiet()
+        });
+        assert!(
+            verdict
+                .text
+                .starts_with("The game did not start. Steam is not running.")
+        );
+
+        let verdict = judge(&Evidence {
+            log: "odd error",
+            success: false,
+            ..quiet()
+        });
+        assert!(verdict.text.ends_with("\nodd error"));
+    }
+
+    #[test]
     fn last_lines_skips_blank_ones() {
         assert_eq!(last_lines("a\nb\n\nc\n", 2), "b\nc");
         assert_eq!(last_lines("", 2), "");
@@ -327,6 +527,7 @@ mod tests {
             game_exe: Some(&dir.path().join("eldenring.exe")),
             loader: None,
             compatible: false,
+            own_start: false,
         });
         for part in [
             "me3: not found",

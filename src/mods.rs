@@ -15,7 +15,7 @@ use crate::randomizer;
 
 pub const SEAMLESS_DLL: &str = "ersc.dll";
 pub const SEAMLESS_INI: &str = "ersc_settings.ini";
-const SEAMLESS_LAUNCHER: &str = "ersc_launcher.exe";
+pub const SEAMLESS_LAUNCHER: &str = "ersc_launcher.exe";
 /// The id of Seamless Co-op when it lies in the game folder, where its own
 /// instructions put it.
 pub const IN_GAME_FOLDER: &str = "SeamlessCoop in the game folder";

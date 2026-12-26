@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -15,7 +15,7 @@ use crate::mods::Mod;
 use crate::randomizer;
 
 const STEAM_APP_ID: u32 = 1_245_620;
-const GAME_EXE: &str = "eldenring.exe";
+pub const GAME_EXE: &str = "eldenring.exe";
 /// Save used for modded solo play. The normal save stays untouched, because
 /// taking modded items online can lead to a ban.
 const SOLO_SAVE: &str = "ER0000-modded.sl2";
@@ -27,6 +27,23 @@ pub fn find_game() -> Option<PathBuf> {
     let (app, library) = steam.find_app(STEAM_APP_ID).ok()??;
     let exe = library.resolve_app_dir(&app).join("Game").join(GAME_EXE);
     exe.is_file().then_some(exe)
+}
+
+/// Steam notes its process here and writes 0 when it closes.
+#[cfg(windows)]
+pub fn is_steam_running() -> Option<bool> {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    let id: u32 = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Valve\Steam\ActiveProcess")
+        .ok()?
+        .get_value("pid")
+        .ok()?;
+    Some(id != 0)
+}
+
+#[cfg(not(windows))]
+pub fn is_steam_running() -> Option<bool> {
+    None
 }
 
 /// A me3 version such as 0.14.0.
@@ -188,19 +205,106 @@ pub fn play(
     command.spawn().context("cannot start me3")
 }
 
+/// A started game.
+#[derive(Debug)]
+pub enum Started {
+    /// me3 runs as long as the game does.
+    Me3(Child),
+    /// Seamless Co-op's launcher starts the game and leaves.
+    CoOp(Child),
+}
+
+/// How a game ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ended {
+    pub success: bool,
+    pub played: Duration,
+}
+
+impl Started {
+    /// Blocks until the game is closed.
+    pub fn wait(self) -> Result<Ended> {
+        match self {
+            Self::Me3(mut me3) => {
+                let start = Instant::now();
+                Ok(Ended {
+                    success: me3.wait()?.success(),
+                    played: start.elapsed(),
+                })
+            }
+            Self::CoOp(mut launcher) => {
+                let start = Instant::now();
+                let mut left_at = None;
+                let has_given_up = move || {
+                    if left_at.is_none() && !matches!(launcher.try_wait(), Ok(None)) {
+                        left_at = Some(Instant::now());
+                    }
+                    start.elapsed() > Duration::from_mins(2)
+                        || left_at.is_some_and(|at| at.elapsed() > Duration::from_secs(15))
+                };
+                let played = watch(|| is_running(GAME_EXE), has_given_up, std::thread::sleep)?;
+                Ok(Ended {
+                    success: true,
+                    played: played.unwrap_or_default(),
+                })
+            }
+        }
+    }
+}
+
+/// Waits for the game to appear and to close again. Returns how long it ran.
+fn watch(
+    mut is_running: impl FnMut() -> Result<bool>,
+    mut has_given_up: impl FnMut() -> bool,
+    pause: impl Fn(Duration),
+) -> Result<Option<Duration>> {
+    while !is_running()? {
+        if has_given_up() {
+            return Ok(None);
+        }
+        pause(Duration::from_millis(500));
+    }
+    let start = Instant::now();
+    while is_running()? {
+        let is_starting = start.elapsed() < Duration::from_mins(2);
+        pause(Duration::from_secs(if is_starting { 1 } else { 10 }));
+    }
+    Ok(Some(start.elapsed()))
+}
+
+/// Whether a program with this file name runs.
+#[cfg(windows)]
+fn is_running(name: &str) -> Result<bool> {
+    let mut command = Command::new("tasklist");
+    command
+        .args(["/FO", "CSV", "/NH", "/FI"])
+        .arg(format!("IMAGENAME eq {name}"))
+        .stdin(Stdio::null());
+    without_console(&mut command);
+    let output = command.output().context("cannot list running programs")?;
+    let list = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    Ok(list.contains(&format!("\"{}\"", name.to_ascii_lowercase())))
+}
+
+#[cfg(not(windows))]
+fn is_running(name: &str) -> Result<bool> {
+    let output = Command::new("pgrep").arg("-x").arg(name).output()?;
+    Ok(output.status.success())
+}
+
 pub fn log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("last-start.log")
 }
 
 #[cfg(windows)]
-fn without_console(command: &mut Command) {
+pub fn without_console(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn without_console(_command: &mut Command) {}
+pub fn without_console(_command: &mut Command) {}
 
 /// Starts the untouched game through Steam, with Easy Anti-Cheat.
 pub fn play_without_mods() -> Result<()> {
@@ -304,6 +408,32 @@ mod tests {
         assert_eq!(Version::parse("me3 1.2.3-rc.1"), Some(Version(1, 2, 3)));
         assert_eq!(Version::parse("me3"), None);
         assert_eq!(Version::parse("me3 one.two.three"), None);
+    }
+
+    #[test]
+    fn a_game_is_watched_from_start_to_end() {
+        let run = |states: &[bool], patience: usize| {
+            let mut states = states.iter();
+            let mut asked = 0;
+            let is_running = || Ok(*states.next().unwrap_or(&false));
+            let has_given_up = || {
+                asked += 1;
+                asked > patience
+            };
+            watch(is_running, has_given_up, |_| {}).unwrap().is_some()
+        };
+        assert!(run(&[false, false, true, true, false], 5));
+        assert!(!run(&[false, false, true], 1));
+    }
+
+    #[test]
+    fn running_programs_are_found() {
+        // This test itself runs. Linux cuts names after 15 characters.
+        let own = std::env::current_exe().unwrap();
+        let own = own.file_name().unwrap().to_str().unwrap();
+        let own = if cfg!(windows) { own } else { &own[..15] };
+        assert!(is_running(own).unwrap());
+        assert!(!is_running("no-such-game.exe").unwrap());
     }
 
     fn sample(kind: ModKind, package: Option<&str>, native: Option<&str>) -> Mod {

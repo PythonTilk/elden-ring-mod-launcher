@@ -173,3 +173,41 @@ fn switches_change_mods_and_settings() {
     window.run_steps(3);
     window.get_by_label("No mod is turned on");
 }
+
+/// Stands in for the real programs: a launcher that starts a short game.
+#[cfg(unix)]
+#[test]
+fn co_op_alone_starts_with_its_own_launcher() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ini = INI.replace("cooppassword = ", "cooppassword = open sesame");
+    drop(player(dir.path(), &ini));
+    let game = dir.path().join("game/eldenring.exe");
+    fs::copy("/bin/sleep", &game).unwrap();
+    let launcher = "mods/Coop/ersc_launcher.exe";
+    write(
+        dir.path(),
+        launcher,
+        "#!/bin/sh\ntest -f SeamlessCoop/ersc.dll || exit 1\n./eldenring.exe 3 &\n",
+    );
+    let all = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(dir.path().join(launcher), all.clone()).unwrap();
+    // The copy in the game folder is only made once Play is clicked.
+    write(dir.path(), "game/ersc_launcher.exe", "");
+    fs::set_permissions(dir.path().join("game/ersc_launcher.exe"), all).unwrap();
+
+    let mut window = open_window(dir.path());
+    assert!(window.query_by_label("me3").is_none(), "me3 is not needed");
+    window.get_by_label("Play").click();
+    let start = Instant::now();
+    while window
+        .query_by_label_contains("The game closed after")
+        .is_none()
+    {
+        assert!(start.elapsed() < Duration::from_secs(20), "no verdict");
+        std::thread::sleep(Duration::from_millis(50));
+        window.step();
+    }
+    let copied = dir.path().join("game/SeamlessCoop/ersc_settings.ini");
+    assert!(fs::read_to_string(copied).unwrap().contains("open sesame"));
+}

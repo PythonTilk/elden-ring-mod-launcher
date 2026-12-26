@@ -1,21 +1,23 @@
 //! The launcher's state, and the slow work it does in the background.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::game::{self, Loader};
+use crate::crash;
+use crate::game::{self, Loader, Started};
 use crate::ini::Setting;
-use crate::key::{Fingerprint, SessionKey};
+use crate::key::{Fingerprint, ModKind, SessionKey};
 use crate::mods::{self, HashCache, Mod, Storage};
-use crate::report::{self, Facts};
+use crate::own_start::OwnStart;
+use crate::report::{self, Evidence, Facts, Verdict};
 use crate::session::{self, Check, Choice, Environment};
 
 /// Discord refuses longer messages without a subscription.
@@ -42,10 +44,7 @@ pub enum Notice {
     Good(String),
     Bad(String),
     /// The game closed soon after its start.
-    Closed {
-        text: String,
-        offer_compatible: bool,
-    },
+    Closed(Verdict),
 }
 
 /// Everything found on this PC in one scan.
@@ -60,10 +59,8 @@ struct Found {
 
 /// A running game.
 struct Running {
-    me3: Child,
-    since: Instant,
-    /// The same moment on the clock that files are dated with.
-    started_at: SystemTime,
+    /// Gets a verdict once the game is closed, if something went wrong.
+    closed: Receiver<Result<Option<Verdict>>>,
 }
 
 enum Done {
@@ -94,6 +91,7 @@ pub struct Launcher {
     checks: Vec<Check>,
     active: Vec<String>,
     settings: Vec<SettingRow>,
+    own_start: Option<OwnStart>,
 }
 
 impl Launcher {
@@ -122,6 +120,7 @@ impl Launcher {
             checks: vec![],
             active: vec![],
             settings: vec![],
+            own_start: None,
         };
         launcher.scan();
         launcher
@@ -184,6 +183,11 @@ impl Launcher {
         self.save_preferences();
     }
 
+    /// Whether Seamless Co-op's own launcher starts the game instead of me3.
+    pub fn uses_own_start(&self) -> bool {
+        self.own_start.is_some()
+    }
+
     /// Collects versions and logs in the background. `take_report` has them.
     pub fn collect_report(&mut self) {
         if self.job.is_some() {
@@ -196,6 +200,7 @@ impl Launcher {
         let game_exe = self.found.game_exe.clone();
         let loader = self.found.loader.clone();
         let compatible = self.preferences.compatible;
+        let own_start = self.uses_own_start();
         self.start("Collecting the logs", move || {
             let text = report::write(&Facts {
                 data_dir: &data_dir,
@@ -205,6 +210,7 @@ impl Launcher {
                 game_exe: game_exe.as_deref(),
                 loader: loader.as_ref(),
                 compatible,
+                own_start,
             });
             Done::Reported(
                 session::write_atomically(&data_dir.join("report.txt"), text.as_bytes())
@@ -417,11 +423,12 @@ impl Launcher {
         if !self.can_play() {
             return;
         }
-        let (Some(exe), Some(loader)) = (self.found.game_exe.clone(), self.found.loader.clone())
-        else {
+        let Some(exe) = self.found.game_exe.clone() else {
             return;
         };
-        let compatible = self.preferences.compatible && loader.can_be_compatible();
+        let (own_start, loader) = (self.own_start.clone(), self.found.loader.clone());
+        let can_try_compatible = !self.preferences.compatible && self.can_be_compatible();
+        let compatible = self.preferences.compatible && self.can_be_compatible();
         let active: Vec<Mod> = self
             .active
             .iter()
@@ -436,14 +443,31 @@ impl Launcher {
                         "the game was not started, because your saves are not backed up",
                     )?;
                 }
-                let active: Vec<&Mod> = active.iter().collect();
                 let started_at = SystemTime::now();
-                let me3 = game::play(&loader.path, &exe, &active, &data_dir, compatible)?;
-                Ok(Running {
-                    me3,
-                    since: Instant::now(),
-                    started_at,
-                })
+                let started = if let Some(own) = own_start {
+                    let replaced = data_dir.join("game-folder-before");
+                    Started::CoOp(own.start(&exe, &data_dir, &replaced)?)
+                } else {
+                    let loader = loader.context("me3 is not installed")?;
+                    let active: Vec<&Mod> = active.iter().collect();
+                    let me3 = game::play(&loader.path, &exe, &active, &data_dir, compatible)?;
+                    Started::Me3(me3)
+                };
+                let co_op = active.iter().find(|m| m.kind == ModKind::SeamlessCoop);
+                let co_op = co_op.and_then(|m| m.natives.first().cloned());
+                let (sender, closed) = channel();
+                thread::spawn(move || {
+                    let verdict = watch(started, started_at, &exe, co_op.as_deref(), &data_dir);
+                    let verdict = verdict.map(|verdict| {
+                        verdict.map(|verdict| Verdict {
+                            try_compatible: verdict.try_compatible && can_try_compatible,
+                            ..verdict
+                        })
+                    });
+                    // Sending only fails when the window has been closed meanwhile.
+                    let _ = sender.send(verdict);
+                });
+                Ok(Running { closed })
             })())
         });
     }
@@ -500,27 +524,19 @@ impl Launcher {
     }
 
     fn poll_game(&mut self) {
-        let Some(running) = &mut self.running else {
+        let Some(running) = &self.running else {
             return;
         };
-        let status = match running.me3.try_wait() {
-            Ok(None) => return,
-            Ok(Some(status)) => status,
-            Err(error) => {
-                self.running = None;
-                self.report(&error.into());
-                return;
-            }
+        let closed = match running.closed.try_recv() {
+            Ok(closed) => closed,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Ok(None),
         };
-        // me3 also reports success when the game has crashed, so the time counts.
-        let played = running.since.elapsed();
-        let log = report::read_logs(&self.data_dir, Some(running.started_at));
         self.running = None;
-        if !status.success() || played < START_TIME {
-            self.notice = Some(Notice::Closed {
-                text: closed_text(&log, status.success(), played),
-                offer_compatible: !self.preferences.compatible && self.can_be_compatible(),
-            });
+        match closed {
+            Ok(Some(verdict)) => self.notice = Some(Notice::Closed(verdict)),
+            Ok(None) => {}
+            Err(error) => self.report(&error),
         }
     }
 
@@ -538,8 +554,10 @@ impl Launcher {
         let key = self.key.as_ref();
         let active = session::active_mods(&self.found.storage.mods, &self.preferences.choices, key);
         let applied = key.map_or(Ok(()), |key| session::apply_key(key, &active));
+        self.own_start = OwnStart::find(&active);
         let environment = Environment {
             game: self.found.game,
+            needs_loader: self.own_start.is_none(),
             has_loader: self.found.loader.is_some(),
             loader_version: self.found.loader.as_ref().and_then(|loader| loader.version),
             other_loader: self.found.other_loader,
@@ -631,22 +649,49 @@ fn sentence(text: &str) -> String {
     text
 }
 
-/// What to tell the player when the game closed on its own.
-fn closed_text(log: &str, success: bool, played: Duration) -> String {
-    let seconds = played.as_secs();
-    let mut text = if seconds < 2 {
-        "The game did not start.".to_owned()
-    } else {
-        format!("The game closed after {seconds} seconds.")
-    };
-    if let Some(reason) = report::explain(log) {
-        text = format!("{text} {reason}");
-    } else if success {
-        text += " The logs show no known reason.";
-    } else {
-        text = format!("{text}\n{}", report::last_lines(log, 4));
+/// Waits for the end of the game and finds out whether something went wrong.
+fn watch(
+    started: Started,
+    started_at: SystemTime,
+    game_exe: &Path,
+    co_op_dll: Option<&Path>,
+    data_dir: &Path,
+) -> Result<Option<Verdict>> {
+    let used_me3 = matches!(started, Started::Me3(_));
+    let ended = started.wait()?;
+    let was_short = !ended.success || ended.played < START_TIME;
+    // Windows needs a moment to record a crash.
+    let attempts = if was_short && cfg!(windows) { 4 } else { 1 };
+    let crash = (0..attempts).find_map(|attempt| {
+        thread::sleep(Duration::from_secs(attempt));
+        let since = started_at.elapsed().unwrap_or(ended.played);
+        crash::last_crash(game::GAME_EXE, since)
+    });
+    if !was_short && crash.is_none() {
+        return Ok(None);
     }
-    text
+    let mut log = report::read_log(data_dir);
+    if used_me3 {
+        log = format!("{log}\n{}", report::read_me3_log(started_at));
+    }
+    let co_op_built = co_op_dll.and_then(crash::build_time);
+    let verdict = report::judge(&Evidence {
+        log: &log,
+        played: ended.played,
+        success: ended.success,
+        crash,
+        steam_runs: game::is_steam_running(),
+        used_me3,
+        co_op_built,
+        // Only worth a comparison if both dates are known.
+        game_built: co_op_built.and_then(|_| crash::build_time(game_exe)),
+    });
+    // The report shows this log, so it should tell the end as well.
+    let log = File::options().append(true).open(game::log_path(data_dir));
+    if let Ok(mut log) = log {
+        let _ = writeln!(log, "\n{}", verdict.text);
+    }
+    Ok(Some(verdict))
 }
 
 #[cfg(test)]
@@ -658,19 +703,5 @@ mod tests {
         assert_eq!(sentence("cannot open x: denied"), "Cannot open x: denied.");
         assert_eq!(sentence("Done."), "Done.");
         assert_eq!(sentence(""), ".");
-    }
-
-    #[test]
-    fn a_closed_game_is_explained() {
-        let steam = "Error: Steam is required to run this game";
-        let text = closed_text(steam, false, Duration::from_secs(1));
-        assert!(text.starts_with("The game did not start. Steam is not running."));
-        let text = closed_text("fine", true, Duration::from_secs(12));
-        assert_eq!(
-            text,
-            "The game closed after 12 seconds. The logs show no known reason."
-        );
-        let text = closed_text("odd error", false, Duration::from_secs(12));
-        assert!(text.ends_with("\nodd error"));
     }
 }

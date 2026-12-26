@@ -388,17 +388,20 @@ impl App {
     fn notice(&self, ui: &mut Ui, notice: &Notice, actions: &mut Vec<Action>) {
         let (text, color) = match notice {
             Notice::Good(text) => (text, GOLD),
-            Notice::Bad(text) | Notice::Closed { text, .. } => (text, SCARLET),
+            Notice::Bad(text) => (text, SCARLET),
+            Notice::Closed(verdict) => (&verdict.text, SCARLET),
         };
         card(color).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(text);
             ui.horizontal(|ui| {
-                if let Notice::Closed {
-                    offer_compatible, ..
-                } = notice
-                {
-                    if *offer_compatible
+                if let Notice::Closed(verdict) = notice {
+                    if let Some(fix) = &verdict.fix
+                        && ui.button(fix_name(fix)).clicked()
+                    {
+                        actions.push(Action::Fix(fix.clone()));
+                    }
+                    if verdict.try_compatible
                         && ui
                             .add_enabled(
                                 self.launcher.can_play(),
@@ -733,6 +736,15 @@ impl App {
 
         ui.add_space(30.0);
         ui.heading("Start");
+        if self.launcher.uses_own_start() {
+            hint(
+                ui,
+                "Seamless Co-op is the only mod that is on, so its own ersc_launcher.exe starts \
+                 the game. For that, the launcher copies it and the SeamlessCoop folder into the \
+                 game folder. With more mods, me3 starts the game.",
+            );
+            return;
+        }
         let possible = self.launcher.can_be_compatible();
         ui.horizontal(|ui| {
             ui.label("Compatibility mode");

@@ -9,7 +9,7 @@ their co-op settings and password, and tells you exactly what is still missing.
 ## Set up
 
 1. Install [me3](https://github.com/garyttierney/me3/releases/latest). It loads the
-   mods into the game.
+   mods into the game. You can skip it if you only use Seamless Co-op.
 2. Download your mods from Nexus into one folder, for example `C:\Mods`. ZIP files
    are fine. The launcher unpacks them.
    - [Seamless Co-op](https://www.nexusmods.com/eldenring/mods/510)
@@ -34,14 +34,16 @@ and friends use the Effigy of Malenia.
 
 ## If the game crashes
 
-The launcher notices when the game closes soon after its start and says why, if the
-logs tell. Try these in order:
+The launcher notices when the game crashes or closes soon after its start. It looks
+in the logs and in the crash records of Windows and says what it found. Try these in
+order:
 
 1. Update me3, Seamless Co-op and the randomizer. After a game update, randomize
    again.
-2. Click **Try compatibility mode**, or turn it on under **Settings**.
-3. Turn all mods off but one under **Mods** and start again, to find the one that
+2. Turn all mods off but one under **Mods** and start again, to find the one that
    crashes.
+3. Click **Try compatibility mode**, or turn it on under **Settings**. It only
+   exists for starts with me3.
 4. Click **Copy report** and ask for help with it. It has versions, mods and logs,
    but no password.
 
@@ -52,6 +54,16 @@ The logs are in these folders. **Open logs** opens the first one.
 
 If the launcher says that `ersc.dll` is missing, your antivirus has probably removed
 it. Look in Windows Security under Protection history.
+
+## How the game is started
+
+- **Only Seamless Co-op is on:** its own `ersc_launcher.exe` starts the game, as its
+  author recommends. The launcher first copies `ersc_launcher.exe` and the
+  `SeamlessCoop` folder from your mod folder into the game folder. What was there
+  before is kept in `%LOCALAPPDATA%\elden-ring-mod-launcher\data\game-folder-before`.
+  Keep `ersc_launcher.exe` next to the `SeamlessCoop` folder, or me3 is used.
+- **More mods are on:** me3 starts the game and loads all of them, with `ersc.dll`
+  for Seamless Co-op. Nothing is copied into the game folder.
 
 ## Good to know
 
@@ -84,6 +96,8 @@ The program is then at `target/release/elden-ring-mod-launcher.exe`.
 | `src/randomizer.rs` | Reads the randomizer's runs and options |
 | `src/ini.rs` | Edits the Seamless Co-op settings |
 | `src/game.rs` | Finds and starts the game, backs up saves |
+| `src/own_start.rs` | Starts the game with Seamless Co-op's own launcher |
+| `src/crash.rs` | Reads crash records of Windows and build dates |
 | `src/report.rs` | Explains failed starts and writes the report |
 | `src/launcher.rs` | State and background work |
 | `src/app.rs`, `src/scene.rs`, `src/theme.rs` | The window |
