@@ -296,11 +296,14 @@ pub fn log_path(data_dir: &Path) -> PathBuf {
     data_dir.join("last-start.log")
 }
 
+/// Hides the console window. Also makes sure that Windows records crashes, even
+/// if the launcher itself was started by a program that turned this off.
 #[cfg(windows)]
 pub fn without_console(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
+    const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_DEFAULT_ERROR_MODE);
 }
 
 #[cfg(not(windows))]

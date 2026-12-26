@@ -193,12 +193,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("elden-crash-test.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        let output = std::process::Command::new(&exe)
-            .args(["crash::tests::crash_on_purpose", "--exact", "--ignored"])
-            .env("CRASH_ON_PURPOSE", "1")
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
+        let mut game = std::process::Command::new(&exe);
+        game.args(["crash::tests::crash_on_purpose", "--exact", "--ignored"])
+            .env("CRASH_ON_PURPOSE", "1");
+        crate::game::without_console(&mut game);
+        assert!(!game.output().unwrap().status.success());
         let crash = (0..20).find_map(|_| {
             std::thread::sleep(Duration::from_millis(500));
             last_crash("elden-crash-test.exe", Duration::from_mins(1))
