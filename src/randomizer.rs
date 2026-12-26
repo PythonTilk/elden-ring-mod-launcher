@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -146,14 +147,28 @@ pub fn last_run(folder: &Path) -> Option<Run> {
         .collect();
     logs.sort();
     let newest = logs.last()?;
-    let started = fs::metadata(newest).ok()?.created().ok();
-    if started.is_some_and(|started| output < started) {
+    if is_older_than_run(
+        output,
+        fs::metadata(newest).ok()?.created().ok(),
+        modified(newest)?,
+    ) {
         return None;
     }
     Run::from_log(newest)
 }
 
-fn modified(path: &Path) -> Option<std::time::SystemTime> {
+/// Whether the output was already there when the logged run started.
+fn is_older_than_run(
+    output: SystemTime,
+    log_created: Option<SystemTime>,
+    log_finished: SystemTime,
+) -> bool {
+    // Copying a folder gives files a new creation time but keeps the time of
+    // their last change. A log "created" after its last change was copied.
+    log_created.is_some_and(|created| created <= log_finished && output < created)
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
@@ -239,6 +254,14 @@ mod tests {
         write_run(dir.path(), OPTIONS);
         fs::remove_file(dir.path().join("regulation.bin")).unwrap();
         assert_eq!(last_run(dir.path()), None);
+    }
+
+    #[test]
+    fn output_of_a_failed_run_is_told_apart_from_a_copied_folder() {
+        let at = |seconds| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        assert!(!is_older_than_run(at(15), Some(at(10)), at(20)));
+        assert!(is_older_than_run(at(5), Some(at(10)), at(20)));
+        assert!(!is_older_than_run(at(15), Some(at(99)), at(20)));
     }
 
     #[test]
