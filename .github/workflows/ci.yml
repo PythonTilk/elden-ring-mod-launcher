@@ -12,10 +12,6 @@ jobs:
         continue-on-error: true
         run: |
           rustc -O probe/abort.rs -o crash-abort.exe; rustc probe/null.rs -o crash-null.exe; rustc probe/ask.rs -o ask.exe
-          Get-Service WerSvc | Format-List Status,StartType
-          reg query "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" 
-          ./crash-abort.exe; "abort exit $LASTEXITCODE"; ./crash-null.exe; "null exit $LASTEXITCODE"
-          Start-Sleep 8
-          Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-3)} -EA SilentlyContinue | Select TimeCreated,ProviderName,Id | Format-Table -Auto
+          Get-Service WerSvc | Select Status,StartType | ConvertTo-Json
           ./ask.exe
           exit 0
